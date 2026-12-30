@@ -26,7 +26,13 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from tritcore.format.bitpack import pack_bp2, pack_t5, quantize_weights_absmean
-from tritcore.kernels.cuda_ptx import bp2_gemv_ptx, has_cuda_ptx, t5_gemv_ptx
+from tritcore.kernels.cuda_ptx import (
+    bp2_gemv_ptx,
+    build_activation_block_mask_ptx,
+    ds_bp2_gemv_ptx,
+    has_cuda_ptx,
+    t5_gemv_ptx,
+)
 from tritcore.kernels.ref_ops import quant_act_int8_absmax
 from tritcore.kernels.triton_double_sparse import (
     build_activation_block_mask,
@@ -225,8 +231,16 @@ def run_benchmark(
                 ("ds80_triton", int(wt_bytes_bp2 * 0.2), lambda: triton_double_sparse(x_sp_i8, sx_sp, bp2, sp_mask, block_k=64)),
             ]
             if has_cuda_ptx():
+                sp_mask_ptx = build_activation_block_mask_ptx(x_sp_i8)
                 cases.append(("bp2_cuda_ptx", wt_bytes_bp2, lambda: bp2_gemv_ptx(x_i8, sx, bp2)))
                 cases.append(("t5_cuda_ptx", wt_bytes_t5, lambda: t5_gemv_ptx(x_i8, sx, t5)))
+                cases.append(
+                    (
+                        "ds_bp2_cuda_ptx",
+                        int(wt_bytes_bp2 * 0.2),
+                        lambda: ds_bp2_gemv_ptx(x_sp_i8, sx_sp, bp2, sp_mask_ptx),
+                    )
+                )
 
             for name, wt_bytes, fn in cases:
                 lat_ms = _benchmark_fn(fn, warmup=warmup, iters=iters, use_cuda_graph=use_cg)
@@ -253,6 +267,18 @@ def main() -> None:
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--iters", type=int, default=50)
     parser.add_argument("--no-cuda-graphs", action="store_true")
+    parser.add_argument(
+        "--shapes",
+        type=str,
+        default="",
+        help="Comma-separated MxK shapes, e.g. '14336x4096,4096x4096'.",
+    )
+    parser.add_argument(
+        "--batches",
+        type=str,
+        default="",
+        help="Comma-separated batch sizes, e.g. '1,4,8,16'.",
+    )
     args = parser.parse_args()
 
     if args.cpu_smoke:
@@ -267,6 +293,15 @@ def main() -> None:
         shapes = DEFAULT_SHAPES
         batches = DEFAULT_BATCHES
         warmup, iters = args.warmup, args.iters
+
+    if args.shapes:
+        shapes = []
+        for item in args.shapes.split(","):
+            m_str, k_str = item.strip().lower().split("x")
+            # Internal tuple convention is (K, M)
+            shapes.append((int(k_str), int(m_str)))
+    if args.batches:
+        batches = [int(b.strip()) for b in args.batches.split(",") if b.strip()]
 
     run_benchmark(shapes, batches, warmup, iters, args.no_cuda_graphs)
 

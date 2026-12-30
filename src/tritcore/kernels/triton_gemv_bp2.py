@@ -61,7 +61,7 @@ if HAS_TRITON:
         offs_b = pid_b * BLOCK_B + tl.arange(0, BLOCK_B)
         mask_m = offs_m < M
         mask_b = offs_b < B
-        shifts = tl.arange(0, 32).to(tl.uint32)
+        shifts = tl.arange(0, 32)
 
         acc_i32 = tl.zeros((BLOCK_B, BLOCK_M), dtype=tl.int32)
         acc_f32 = tl.zeros((BLOCK_B, BLOCK_M), dtype=tl.float32)
@@ -81,10 +81,10 @@ if HAS_TRITON:
             else:
                 w_idx = row_word_base + kw
 
-            pos_u = tl.load(pos_ptr + w_idx, mask=mask_m, other=0).to(tl.uint32, bitcast=True)
-            neg_u = tl.load(neg_ptr + w_idx, mask=mask_m, other=0).to(tl.uint32, bitcast=True)
-            pos_bits = ((pos_u[:, None] >> shifts[None, :]) & 1).to(tl.int32)
-            neg_bits = ((neg_u[:, None] >> shifts[None, :]) & 1).to(tl.int32)
+            pos_w = tl.load(pos_ptr + w_idx, mask=mask_m, other=0)
+            neg_w = tl.load(neg_ptr + w_idx, mask=mask_m, other=0)
+            pos_bits = (pos_w[:, None] >> shifts[None, :]) & 1
+            neg_bits = (neg_w[:, None] >> shifts[None, :]) & 1
             w_tile = pos_bits - neg_bits
 
             k_offs = kw * 32 + tl.arange(0, 32)
@@ -141,6 +141,7 @@ if HAS_TRITON:
         RETURN_INT32: tl.constexpr,
         BLOCK_B: tl.constexpr,
         BLOCK_M: tl.constexpr,
+        BLOCK_K_WORDS: tl.constexpr,
     ):
         pid_m = tl.program_id(0)
         pid_b = tl.program_id(1)
@@ -148,7 +149,9 @@ if HAS_TRITON:
         offs_b = pid_b * BLOCK_B + tl.arange(0, BLOCK_B)
         mask_m = offs_m < M
         mask_b = offs_b < B
-        shifts = tl.arange(0, 32).to(tl.uint32)
+        shifts = tl.arange(0, 32)
+        kw_local = tl.arange(0, BLOCK_K_WORDS)
+        BLOCK_K: tl.constexpr = BLOCK_K_WORDS * 32
 
         acc_i32 = tl.zeros((BLOCK_B, BLOCK_M), dtype=tl.int32)
         acc_f32 = tl.zeros((BLOCK_B, BLOCK_M), dtype=tl.float32)
@@ -160,32 +163,35 @@ if HAS_TRITON:
         else:
             row_word_base = offs_m * K_WORDS
 
-        for kw in range(0, K_WORDS):
+        for kw_base in range(0, K_WORDS, BLOCK_K_WORDS):
+            kw_offs = kw_base + kw_local
+            kw_mask = kw_offs < K_WORDS
             if SWIZZLED:
-                tk = kw // TILE_K_WORDS
-                rk = kw % TILE_K_WORDS
-                w_idx = row_word_base + tk * (TILE_M * TILE_K_WORDS) + rk
+                tk = kw_offs // TILE_K_WORDS
+                rk = kw_offs % TILE_K_WORDS
+                w_idx = row_word_base[:, None] + tk[None, :] * (TILE_M * TILE_K_WORDS) + rk[None, :]
             else:
-                w_idx = row_word_base + kw
+                w_idx = row_word_base[:, None] + kw_offs[None, :]
 
-            pos_u = tl.load(pos_ptr + w_idx, mask=mask_m, other=0).to(tl.uint32, bitcast=True)
-            neg_u = tl.load(neg_ptr + w_idx, mask=mask_m, other=0).to(tl.uint32, bitcast=True)
-            pos_bits = ((pos_u[:, None] >> shifts[None, :]) & 1).to(tl.int8)
-            neg_bits = ((neg_u[:, None] >> shifts[None, :]) & 1).to(tl.int8)
-            w_i8 = pos_bits - neg_bits
+            w_mask = mask_m[:, None] & kw_mask[None, :]
+            pos_w = tl.load(pos_ptr + w_idx, mask=w_mask, other=0)
+            neg_w = tl.load(neg_ptr + w_idx, mask=w_mask, other=0)
+            pos_bits = ((pos_w[:, :, None] >> shifts[None, None, :]) & 1).to(tl.int8)
+            neg_bits = ((neg_w[:, :, None] >> shifts[None, None, :]) & 1).to(tl.int8)
+            w_i8 = tl.reshape(pos_bits - neg_bits, (BLOCK_M, BLOCK_K))
 
-            k_offs = kw * 32 + tl.arange(0, 32)
+            k_offs = kw_base * 32 + tl.arange(0, BLOCK_K)
             x_mask = mask_b[:, None] & (k_offs[None, :] < K)
             x_i8 = tl.load(x_ptr + offs_b[:, None] * stride_xb + k_offs[None, :], mask=x_mask, other=0).to(tl.int8)
 
             if GROUP_SIZE > 0 and not RETURN_INT32:
-                dot = tl.dot(x_i8, tl.trans(w_i8))
-                g = (kw * 32) // GROUP_SIZE
+                dot = tl.dot(x_i8, tl.trans(w_i8), out_dtype=tl.int32)
+                g = (kw_base * 32) // GROUP_SIZE
                 num_g = tl.cdiv(K, GROUP_SIZE)
                 sw_g = tl.load(sw_ptr + offs_m * num_g + g, mask=mask_m, other=0.0).to(tl.float32)
                 acc_f32 += dot.to(tl.float32) * sw_g[None, :]
             else:
-                acc_i32 = tl.dot(x_i8, tl.trans(w_i8), acc_i32)
+                acc_i32 = tl.dot(x_i8, tl.trans(w_i8), acc_i32, out_dtype=tl.int32)
 
         out_mask = mask_b[:, None] & mask_m[None, :]
         out_ptrs = out_ptr + offs_b[:, None] * stride_ob + offs_m[None, :] * stride_om
@@ -260,7 +266,7 @@ def _launch_bp2(
     has_bias = (bias is not None) and (not return_int32)
     bias_ptr = bias.float().contiguous() if has_bias and bias is not None else out_buf
 
-    if b < 16:
+    if b < 8:
         if b == 1:
             block_b, block_m, num_warps = 1, 32, 4
         elif b <= 4:
@@ -295,7 +301,18 @@ def _launch_bp2(
             num_warps=num_warps,
         )
     else:
+        # Route B >= 8 (padding B=8..15 to BLOCK_B=16) onto INT8 Tensor Core tl.dot
+        # with vectorized 128-bit coalesced loads (BLOCK_K_WORDS=4 -> 128 trits).
         block_b, block_m = 16, 32
+        if gs_int > 0 and not return_int32:
+            if gs_int % 128 == 0:
+                block_k_words = 4
+            elif gs_int % 64 == 0:
+                block_k_words = 2
+            else:
+                block_k_words = 1
+        else:
+            block_k_words = 4
         grid = (math.ceil(m / block_m), math.ceil(b / block_b))
         _bp2_gemm_batched_kernel[grid](
             x_2d,
@@ -321,6 +338,7 @@ def _launch_bp2(
             RETURN_INT32=return_int32,
             BLOCK_B=block_b,
             BLOCK_M=block_m,
+            BLOCK_K_WORDS=block_k_words,
             num_warps=4,
             num_stages=2,
         )

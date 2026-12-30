@@ -10,15 +10,21 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from tritcore.format.bitpack import PackedTernaryTensor, pack_bp2
+from tritcore.kernels.cuda_ptx import (
+    build_activation_block_mask_ptx,
+    ds_bp2_gemv_ptx,
+    has_cuda_ptx,
+)
 from tritcore.kernels.ref_ops import quant_act_int8_absmax, rmsnorm_ref
 from tritcore.kernels.triton_double_sparse import (
     block_mask_sparsity,
     build_activation_block_mask,
     triton_double_sparse,
 )
+from tritcore.kernels.triton_qat import has_triton
 from tritcore.nn.bitlinear import BitLinear
 
-SparseBackend = Literal["auto", "triton", "ref"]
+SparseBackend = Literal["auto", "cuda_ptx", "triton", "ref"]
 
 
 def relu_squared(x: Tensor) -> Tensor:
@@ -45,7 +51,7 @@ class DoubleSparseBitLinear(nn.Module):
         super().__init__()
         if packed_bp2.fmt != "BP2_200":
             raise ValueError("DoubleSparseBitLinear requires a BP2_200 PackedTernaryTensor")
-        if backend not in ("auto", "triton", "ref"):
+        if backend not in ("auto", "cuda_ptx", "triton", "ref"):
             raise ValueError(f"Unsupported backend: {backend!r}")
         if block_k <= 0:
             raise ValueError(f"block_k must be positive, got {block_k}")
@@ -62,6 +68,7 @@ class DoubleSparseBitLinear(nn.Module):
         self.subln = subln
         self.eps = eps
         self.last_block_sparsity: float = 0.0
+        self.last_backend: str = ""
 
         self.register_buffer("scales", packed_bp2.scales.detach().clone())
         self.register_buffer("pos_plane", packed_bp2.pos_plane.detach().clone())  # type: ignore[union-attr]
@@ -118,6 +125,32 @@ class DoubleSparseBitLinear(nn.Module):
             eps=layer.eps,
         )
 
+    def _resolve_backend(self, x: Tensor, batch_size: int) -> str:
+        can_ptx = (
+            x.is_cuda
+            and has_cuda_ptx()
+            and self.block_k == 64
+            and self.group_size is None
+        )
+        if self.backend == "ref":
+            return "ref"
+        if self.backend == "cuda_ptx":
+            if can_ptx:
+                return "cuda_ptx"
+            raise RuntimeError(
+                "backend='cuda_ptx' requires CUDA, nvcc, block_k=64, and group_size=None"
+            )
+        if self.backend == "triton":
+            return "triton" if (x.is_cuda and has_triton()) else "ref"
+        # auto: B <= 8 sparse FFN decode -> fused ds_bp2_cuda_ptx; B > 8 prefill -> Triton INT8 TC.
+        if can_ptx and batch_size <= 8:
+            return "cuda_ptx"
+        if x.is_cuda and has_triton():
+            return "triton"
+        if can_ptx:
+            return "cuda_ptx"
+        return "ref"
+
     def forward(self, x: Tensor) -> Tensor:
         out_dtype = x.dtype if x.is_floating_point() else torch.float32
         act = relu_squared(x) if self.apply_relu2 else x
@@ -125,10 +158,28 @@ class DoubleSparseBitLinear(nn.Module):
             act = rmsnorm_ref(act, self.subln_weight, eps=self.eps)  # type: ignore[arg-type]
 
         x_int8, scale_x = quant_act_int8_absmax(act, eps=1e-5)
+        batch_size = x_int8.reshape(-1, self.in_features).shape[0]
+        chosen = self._resolve_backend(x_int8, batch_size)
+        self.last_backend = chosen
+
+        if chosen == "cuda_ptx":
+            block_mask = build_activation_block_mask_ptx(x_int8)
+            self.last_block_sparsity = block_mask_sparsity(
+                block_mask, self.in_features, block_k=self.block_k
+            )
+            return ds_bp2_gemv_ptx(
+                x_int8,
+                scale_x,
+                self.packed_weight,
+                block_mask,
+                bias=self.bias,  # type: ignore[arg-type]
+                out_dtype=out_dtype,
+            )
+
         block_mask = build_activation_block_mask(x_int8, block_k=self.block_k)
         self.last_block_sparsity = block_mask_sparsity(block_mask, self.in_features, block_k=self.block_k)
 
-        if self.backend == "ref":
+        if chosen == "ref":
             # Force CPU-equivalent masked path via temporary group/ref dispatch.
             from tritcore.format.bitpack import unpack_bp2
             from tritcore.kernels.ref_ops import double_sparse_ternary_ref

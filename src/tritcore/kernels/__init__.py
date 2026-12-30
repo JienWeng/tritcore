@@ -3,9 +3,13 @@
 from tritcore.kernels.cuda_ptx import (
     bp2_gemv_int32_ptx,
     bp2_gemv_ptx,
+    build_activation_block_mask_ptx,
+    ds_bp2_gemv_int32_ptx,
+    ds_bp2_gemv_ptx,
     has_cuda_ptx,
     t5_gemv_int32_ptx,
     t5_gemv_ptx,
+    unpack_t5_to_bp2,
 )
 from tritcore.kernels.ref_ops import (
     bitlinear_ste_ref,
@@ -38,8 +42,11 @@ __all__ = [
     "bp2_gemv_int32_ptx",
     "bp2_gemv_ptx",
     "build_activation_block_mask",
+    "build_activation_block_mask_ptx",
     "dequant_weight_ternary",
     "double_sparse_ternary_ref",
+    "ds_bp2_gemv_int32_ptx",
+    "ds_bp2_gemv_ptx",
     "exact_int32_ternary_matmul",
     "fused_bitlinear_qat",
     "has_cuda_ptx",
@@ -54,4 +61,5 @@ __all__ = [
     "triton_gemv_bp2_int32",
     "triton_gemv_t5",
     "triton_gemv_t5_int32",
+    "unpack_t5_to_bp2",
 ]

@@ -18,7 +18,12 @@ from tritcore.format.bitpack import (
     unpack_t5,
 )
 from tritcore.format.checkpoint import load_bitbin_full, save_bitbin
-from tritcore.kernels.cuda_ptx import bp2_gemv_ptx, has_cuda_ptx, t5_gemv_ptx
+from tritcore.kernels.cuda_ptx import (
+    bp2_gemv_ptx,
+    has_cuda_ptx,
+    t5_gemv_ptx,
+    unpack_t5_to_bp2,
+)
 from tritcore.kernels.ref_ops import (
     quant_act_int8_absmax,
     rescale_ternary_matmul,
@@ -58,6 +63,7 @@ class PackedTernaryLinear(nn.Module):
         self.backend: InferenceBackend = backend
         self.subln: bool = subln
         self.eps: float = eps
+        self.last_backend: str = ""
 
         self.register_buffer("scales", packed_weight.scales.detach().clone())
         self.register_buffer(
@@ -149,17 +155,50 @@ class PackedTernaryLinear(nn.Module):
         cls,
         path: str | Path,
         backend: InferenceBackend = "auto",
+        unpack_to_bp2: bool = False,
+        device: torch.device | str | None = None,
     ) -> "PackedTernaryLinear":
-        """Load and SHA-256-verify a ``.bitbin`` file into ``PackedTernaryLinear``."""
+        """Load and SHA-256-verify a ``.bitbin`` file into ``PackedTernaryLinear``.
+
+        Args:
+            path: Path to the ``.bitbin`` checkpoint (default on-disk format is ``T5_160``).
+            backend: Execution backend (``"auto"``, ``"cuda_ptx"``, ``"triton"``, ``"ref"``).
+            unpack_to_bp2: If True and the checkpoint is ``T5_160``, unpack on-the-fly
+                to swizzled ``BP2_200`` (using the fast GPU PTX unpack kernel when on CUDA).
+            device: Optional target device to move tensors to prior to optional GPU unpack.
+        """
         packed, extras = load_bitbin_full(path)
         subln_w = extras["subln_weight"]
+        bias = extras["bias"]
+        if device is not None:
+            packed = packed.to(device)
+            if subln_w is not None:
+                subln_w = subln_w.to(device)
+            if bias is not None:
+                bias = bias.to(device)
+        if unpack_to_bp2 and packed.fmt == "T5_160":
+            packed = unpack_t5_to_bp2(packed, tile_m=128, tile_k=64)
         return cls(
             packed_weight=packed,
             backend=backend,
             subln=subln_w is not None,
             subln_weight=subln_w,
-            bias=extras["bias"],
+            bias=bias,
             eps=extras["eps"],
+        )
+
+    def to_bp2(self) -> "PackedTernaryLinear":
+        """Return a ``BP2_200`` view/conversion of this layer (fast GPU unpack for ``T5_160``)."""
+        if self.fmt == "BP2_200":
+            return self
+        packed_bp2 = unpack_t5_to_bp2(self.packed_weight, tile_m=128, tile_k=64)
+        return PackedTernaryLinear(
+            packed_weight=packed_bp2,
+            backend=self.backend,
+            subln=self.subln,
+            subln_weight=self.subln_weight,
+            bias=self.bias,
+            eps=self.eps,
         )
 
     def memory_bytes(self) -> int:
@@ -182,11 +221,13 @@ class PackedTernaryLinear(nn.Module):
             )
         if self.backend == "triton":
             return "triton" if (x.is_cuda and has_triton()) else "ref"
-        # auto: prefer CUDA C++/PTX for small-batch decode (B <= 16), Triton for larger batches.
-        if x.is_cuda and has_cuda_ptx() and self.group_size is None and batch_size <= 16:
+        # auto: B <= 8 decode -> register-tiled CUDA C++/PTX; B > 8 prefill -> vectorized INT8 TC Triton.
+        if x.is_cuda and has_cuda_ptx() and self.group_size is None and batch_size <= 8:
             return "cuda_ptx"
         if x.is_cuda and has_triton():
             return "triton"
+        if x.is_cuda and has_cuda_ptx() and self.group_size is None:
+            return "cuda_ptx"
         return "ref"
 
     def forward(self, x: Tensor) -> Tensor:
@@ -198,6 +239,7 @@ class PackedTernaryLinear(nn.Module):
         x_2d = x_int8.reshape(-1, self.in_features)
         sx_2d = scale_x.reshape(x_2d.shape[0], 1)
         chosen = self._resolve_backend(x_2d, x_2d.shape[0])
+        self.last_backend = chosen
         packed = self.packed_weight
 
         if chosen == "cuda_ptx":

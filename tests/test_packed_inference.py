@@ -7,13 +7,14 @@ from pathlib import Path
 import pytest
 import torch
 
-from tritcore.format.bitpack import pack_bp2, pack_t5
+from tritcore.format.bitpack import pack_bp2, pack_t5, unpack_bp2
 from tritcore.kernels.cuda_ptx import (
     bp2_gemv_int32_ptx,
     bp2_gemv_ptx,
     has_cuda_ptx,
     t5_gemv_int32_ptx,
     t5_gemv_ptx,
+    unpack_t5_to_bp2,
 )
 from tritcore.kernels.ref_ops import exact_int32_ternary_matmul, quant_act_int8_absmax
 from tritcore.kernels.triton_gemv_bp2 import triton_gemv_bp2, triton_gemv_bp2_int32
@@ -75,7 +76,7 @@ def test_bitlinear_to_packed_linear_parity_and_bitbin(
 
 @pytest.mark.skipif(not torch.cuda.is_available() or not has_triton(), reason="CUDA + Triton required")
 @pytest.mark.parametrize("shape", [(13, 37), (129, 255), (768, 3072)])
-@pytest.mark.parametrize("batch", [1, 4, 16, 64])
+@pytest.mark.parametrize("batch", [1, 2, 4, 8, 16, 64])
 def test_cuda_triton_packed_gemv_parity(shape: tuple[int, int], batch: int) -> None:
     torch.manual_seed(101 + batch)
     m, k = shape
@@ -106,7 +107,7 @@ def test_cuda_triton_packed_gemv_parity(shape: tuple[int, int], batch: int) -> N
 
 @pytest.mark.skipif(not has_cuda_ptx(), reason="CUDA + nvcc required for CUDA C++/PTX extension")
 @pytest.mark.parametrize("shape", [(13, 37), (129, 255), (768, 3072)])
-@pytest.mark.parametrize("batch", [1, 4, 16, 64])
+@pytest.mark.parametrize("batch", [1, 2, 4, 8, 16, 64])
 def test_cuda_ptx_gemv_exact_parity(shape: tuple[int, int], batch: int) -> None:
     torch.manual_seed(202 + batch)
     m, k = shape
@@ -126,3 +127,39 @@ def test_cuda_ptx_gemv_exact_parity(shape: tuple[int, int], batch: int) -> None:
     assert torch.equal(t5_gemv_int32_ptx(x_i8, t5), ref_i32)
     assert torch.allclose(bp2_gemv_ptx(x_i8, sx, bp2, bias=bias), ref_fp, atol=1e-3, rtol=1e-3)
     assert torch.allclose(t5_gemv_ptx(x_i8, sx, t5, bias=bias), ref_fp, atol=1e-3, rtol=1e-3)
+
+
+@pytest.mark.skipif(not has_cuda_ptx(), reason="CUDA + nvcc required for GPU T5->BP2 unpack")
+@pytest.mark.parametrize("shape", [(13, 37), (129, 255), (512, 1024)])
+def test_t5_to_bp2_gpu_unpack_and_auto_dispatch(tmp_path: Path, shape: tuple[int, int]) -> None:
+    torch.manual_seed(606)
+    m, k = shape
+    w_q = torch.randint(-1, 2, (m, k), dtype=torch.int8, device="cuda")
+    scales = torch.rand(m, 1, dtype=torch.float32, device="cuda") + 0.1
+    t5 = pack_t5(w_q, scales=scales, pad_k_multiple=80)
+    bp2_from_t5 = unpack_t5_to_bp2(t5)
+    assert bp2_from_t5.fmt == "BP2_200"
+    assert bp2_from_t5.swizzled
+    assert torch.equal(unpack_bp2(bp2_from_t5), w_q)
+
+    # Verify .bitbin T5_160 load with unpack_to_bp2=True vs direct T5_160 execution + auto-dispatch.
+    layer = BitLinear(k, m, bias=True, mode="ste_ref", subln=False).cuda()
+    packed_t5 = PackedTernaryLinear.from_bitlinear(layer, fmt="T5_160", backend="auto").cuda()
+    ckpt = tmp_path / f"t5_{m}x{k}.bitbin"
+    packed_t5.save_bitbin(ckpt)
+
+    reloaded_t5 = PackedTernaryLinear.load_bitbin(ckpt, backend="auto", unpack_to_bp2=False, device="cuda")
+    reloaded_bp2 = PackedTernaryLinear.load_bitbin(ckpt, backend="auto", unpack_to_bp2=True, device="cuda")
+    converted_bp2 = reloaded_t5.to_bp2()
+    assert reloaded_t5.fmt == "T5_160"
+    assert reloaded_bp2.fmt == "BP2_200"
+    assert converted_bp2.fmt == "BP2_200"
+
+    for b, expected_backend in [(1, "cuda_ptx"), (4, "cuda_ptx"), (8, "cuda_ptx"), (16, "triton")]:
+        x = torch.randn(b, k, device="cuda")
+        y_t5 = reloaded_t5(x)
+        y_bp2 = reloaded_bp2(x)
+        y_conv = converted_bp2(x)
+        assert reloaded_bp2.last_backend == expected_backend
+        assert torch.allclose(y_bp2, y_t5, atol=1e-3, rtol=1e-3)
+        assert torch.allclose(y_conv, y_t5, atol=1e-3, rtol=1e-3)
