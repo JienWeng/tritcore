@@ -43,7 +43,7 @@ if HAS_TRITON:
     ):
         pid_w = tl.program_id(0)
         pid_b = tl.program_id(1)
-        word = tl.zeros((), dtype=tl.int32)
+        word = tl.zeros((), dtype=tl.uint32)
         base_bk = pid_w * 32
         row_x = x_ptr + pid_b * stride_xb
         for bit in range(0, 32):
@@ -53,9 +53,9 @@ if HAS_TRITON:
                 offs = k_start + tl.arange(0, BLOCK_K)
                 k_mask = offs < K
                 xv = tl.load(row_x + offs, mask=k_mask, other=0)
-                nz = tl.max(tl.where(k_mask, (xv != 0).to(tl.int32), 0), axis=0)
+                nz = tl.max(tl.where(k_mask, (xv != 0).to(tl.uint32), tl.zeros((), dtype=tl.uint32)), axis=0)
                 word = word | (nz << bit)
-        tl.store(mask_ptr + pid_b * stride_mb + pid_w, word)
+        tl.store(mask_ptr + pid_b * stride_mb + pid_w, word.to(tl.int32, bitcast=True))
 
     @triton.jit
     def _double_sparse_bp2_single_kernel(
@@ -87,7 +87,7 @@ if HAS_TRITON:
         pid_b = tl.program_id(1)
         offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
         mask_m = offs_m < M
-        shifts = tl.arange(0, 32).to(tl.uint32)
+        shifts = tl.arange(0, 32)
         k_words = tl.cdiv(K, 32)
 
         if SWIZZLED:
@@ -102,8 +102,8 @@ if HAS_TRITON:
         row_mask = mask_ptr + pid_b * stride_mb
 
         for bk in range(0, NUM_BLOCKS_K):
-            mw = tl.load(row_mask + (bk >> 5)).to(tl.uint32, bitcast=True)
-            is_active = ((mw >> (bk & 31).to(tl.uint32)) & 1).to(tl.int32)
+            mw = tl.load(row_mask + (bk >> 5))
+            is_active = (mw >> (bk & 31)) & 1
             if is_active != 0:
                 kw_base = bk * 2
                 for sub in range(0, 2):
@@ -116,10 +116,10 @@ if HAS_TRITON:
                             w_idx = row_word_base + tk * (TILE_M * TILE_K_WORDS) + rk
                         else:
                             w_idx = row_word_base + kw
-                        pos_u = tl.load(pos_ptr + w_idx, mask=mask_m, other=0).to(tl.uint32, bitcast=True)
-                        neg_u = tl.load(neg_ptr + w_idx, mask=mask_m, other=0).to(tl.uint32, bitcast=True)
-                        pos_bits = ((pos_u[:, None] >> shifts[None, :]) & 1).to(tl.int32)
-                        neg_bits = ((neg_u[:, None] >> shifts[None, :]) & 1).to(tl.int32)
+                        pos_w = tl.load(pos_ptr + w_idx, mask=mask_m, other=0)
+                        neg_w = tl.load(neg_ptr + w_idx, mask=mask_m, other=0)
+                        pos_bits = (pos_w[:, None] >> shifts[None, :]) & 1
+                        neg_bits = (neg_w[:, None] >> shifts[None, :]) & 1
                         w_tile = pos_bits - neg_bits
                         x_vec = tl.load(row_x + k_offs, mask=k_offs < K, other=0).to(tl.int32)
                         acc_i32 += tl.sum(w_tile * x_vec[None, :], axis=1)
@@ -165,7 +165,7 @@ if HAS_TRITON:
         offs_b = pid_b * BLOCK_B + tl.arange(0, BLOCK_B)
         mask_m = offs_m < M
         mask_b = offs_b < B
-        shifts = tl.arange(0, 32).to(tl.uint32)
+        shifts = tl.arange(0, 32)
         k_words = tl.cdiv(K, 32)
 
         if SWIZZLED:
@@ -178,10 +178,8 @@ if HAS_TRITON:
         acc_i32 = tl.zeros((BLOCK_B, BLOCK_M), dtype=tl.int32)
 
         for bk in range(0, NUM_BLOCKS_K):
-            mw = tl.load(mask_ptr + offs_b * stride_mb + (bk >> 5), mask=mask_b, other=0).to(
-                tl.uint32, bitcast=True
-            )
-            active_bits = ((mw >> (bk & 31).to(tl.uint32)) & 1).to(tl.int32)
+            mw = tl.load(mask_ptr + offs_b * stride_mb + (bk >> 5), mask=mask_b, other=0)
+            active_bits = (mw >> (bk & 31)) & 1
             any_active = tl.max(active_bits, axis=0)
             if any_active != 0:
                 kw_base = bk * 2
@@ -195,10 +193,10 @@ if HAS_TRITON:
                             w_idx = row_word_base + tk * (TILE_M * TILE_K_WORDS) + rk
                         else:
                             w_idx = row_word_base + kw
-                        pos_u = tl.load(pos_ptr + w_idx, mask=mask_m, other=0).to(tl.uint32, bitcast=True)
-                        neg_u = tl.load(neg_ptr + w_idx, mask=mask_m, other=0).to(tl.uint32, bitcast=True)
-                        pos_bits = ((pos_u[:, None] >> shifts[None, :]) & 1).to(tl.int8)
-                        neg_bits = ((neg_u[:, None] >> shifts[None, :]) & 1).to(tl.int8)
+                        pos_w = tl.load(pos_ptr + w_idx, mask=mask_m, other=0)
+                        neg_w = tl.load(neg_ptr + w_idx, mask=mask_m, other=0)
+                        pos_bits = ((pos_w[:, None] >> shifts[None, :]) & 1).to(tl.int8)
+                        neg_bits = ((neg_w[:, None] >> shifts[None, :]) & 1).to(tl.int8)
                         w_i8 = pos_bits - neg_bits
                         x_mask = mask_b[:, None] & (k_offs[None, :] < K)
                         x_i8 = tl.load(
@@ -206,7 +204,7 @@ if HAS_TRITON:
                             mask=x_mask,
                             other=0,
                         ).to(tl.int8)
-                        acc_i32 = tl.dot(x_i8, tl.trans(w_i8), acc_i32)
+                        acc_i32 = tl.dot(x_i8, tl.trans(w_i8), acc_i32, out_dtype=tl.int32)
 
         sx = tl.load(sx_ptr + offs_b, mask=mask_b, other=0.0).to(tl.float32)
         sw = tl.load(sw_ptr + offs_m, mask=mask_m, other=0.0).to(tl.float32)
@@ -339,7 +337,7 @@ def triton_double_sparse(
     has_bias = bias is not None
     bias_ptr = bias.float().contiguous() if bias is not None else out_buf
 
-    if b <= 8:
+    if b < 8:
         block_m = 32
         grid = (math.ceil(m / block_m), b)
         _double_sparse_bp2_single_kernel[grid](

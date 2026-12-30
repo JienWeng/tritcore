@@ -153,15 +153,15 @@ if HAS_TRITON:
         row_y = w_deq_ptr + row * stride_ym
 
         sum_abs = 0.0
-        for start in range(g_start, g_end, BLOCK_K):
-            offs = start + tl.arange(0, BLOCK_K)
+        for offset in range(0, GROUP_SIZE, BLOCK_K):
+            offs = g_start + offset + tl.arange(0, BLOCK_K)
             mask = offs < g_end
             wv = tl.load(row_w + offs, mask=mask, other=0.0).to(tl.float32)
             sum_abs += tl.sum(tl.where(mask, tl.abs(wv), 0.0), axis=0)
 
         gamma = tl.maximum(sum_abs / g_len, quant_eps)
-        for start in range(g_start, g_end, BLOCK_K):
-            offs = start + tl.arange(0, BLOCK_K)
+        for offset in range(0, GROUP_SIZE, BLOCK_K):
+            offs = g_start + offset + tl.arange(0, BLOCK_K)
             mask = offs < g_end
             wv = tl.load(row_w + offs, mask=mask, other=0.0).to(tl.float32)
             q = libdevice.rint(wv / gamma)
@@ -467,7 +467,8 @@ def _fused_bitlinear_qat_forward_triton(
     has_bias = bias is not None
     bias_ptr = bias.contiguous() if has_bias else c_mat
 
-    grid = lambda meta: (triton.cdiv(n, meta["BLOCK_N"]) * triton.cdiv(m, meta["BLOCK_M"]),)
+    def grid(meta):
+        return (triton.cdiv(n, meta["BLOCK_N"]) * triton.cdiv(m, meta["BLOCK_M"]),)
     _fused_bitlinear_matmul_kernel[grid](
         a_mat,
         b_mat,

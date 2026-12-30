@@ -98,7 +98,6 @@ if HAS_TRITON:
         mask_b = offs_b < B
 
         acc_i32 = tl.zeros((BLOCK_B, BLOCK_M), dtype=tl.int32)
-        acc_f32 = tl.zeros((BLOCK_B, BLOCK_M), dtype=tl.float32)
 
         for byte_start in range(0, K_BYTES, BLOCK_BYTES):
             byte_offs = byte_start + tl.arange(0, BLOCK_BYTES)
@@ -185,11 +184,11 @@ if HAS_TRITON:
             x3 = tl.load(x_base + (k_base + 3)[None, :], mask=mask_b[:, None] & ((k_base + 3)[None, :] < K), other=0).to(tl.int8)
             x4 = tl.load(x_base + (k_base + 4)[None, :], mask=mask_b[:, None] & ((k_base + 4)[None, :] < K), other=0).to(tl.int8)
 
-            acc_i32 = tl.dot(x0, tl.trans(t0), acc_i32)
-            acc_i32 = tl.dot(x1, tl.trans(t1), acc_i32)
-            acc_i32 = tl.dot(x2, tl.trans(t2), acc_i32)
-            acc_i32 = tl.dot(x3, tl.trans(t3), acc_i32)
-            acc_i32 = tl.dot(x4, tl.trans(t4), acc_i32)
+            acc_i32 = tl.dot(x0, tl.trans(t0), acc_i32, out_dtype=tl.int32)
+            acc_i32 = tl.dot(x1, tl.trans(t1), acc_i32, out_dtype=tl.int32)
+            acc_i32 = tl.dot(x2, tl.trans(t2), acc_i32, out_dtype=tl.int32)
+            acc_i32 = tl.dot(x3, tl.trans(t3), acc_i32, out_dtype=tl.int32)
+            acc_i32 = tl.dot(x4, tl.trans(t4), acc_i32, out_dtype=tl.int32)
 
         out_mask = mask_b[:, None] & mask_m[None, :]
         out_ptrs = out_ptr + offs_b[:, None] * stride_ob + offs_m[None, :] * stride_om
@@ -261,7 +260,7 @@ def _launch_t5(
     has_bias = (bias is not None) and (not return_int32)
     bias_ptr = bias.float().contiguous() if has_bias and bias is not None else out_buf
 
-    if b < 16:
+    if b < 8:
         if b == 1:
             block_b, block_m, block_bytes = 1, 32, 16
         elif b <= 4:

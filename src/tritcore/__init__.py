@@ -21,7 +21,10 @@ from tritcore.kernels import (
     bp2_gemv_int32_ptx,
     bp2_gemv_ptx,
     build_activation_block_mask,
+    build_activation_block_mask_ptx,
     double_sparse_ternary_ref,
+    ds_bp2_gemv_int32_ptx,
+    ds_bp2_gemv_ptx,
     exact_int32_ternary_matmul,
     fused_bitlinear_qat,
     has_cuda_ptx,
@@ -36,6 +39,7 @@ from tritcore.kernels import (
     triton_gemv_bp2_int32,
     triton_gemv_t5,
     triton_gemv_t5_int32,
+    unpack_t5_to_bp2,
 )
 from tritcore.nn import (
     BitLinear,
@@ -44,7 +48,7 @@ from tritcore.nn import (
     relu_squared,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "BitLinear",
@@ -60,7 +64,10 @@ __all__ = [
     "bp2_gemv_int32_ptx",
     "bp2_gemv_ptx",
     "build_activation_block_mask",
+    "build_activation_block_mask_ptx",
     "double_sparse_ternary_ref",
+    "ds_bp2_gemv_int32_ptx",
+    "ds_bp2_gemv_ptx",
     "exact_int32_ternary_matmul",
     "fused_bitlinear_qat",
     "has_cuda_ptx",
@@ -86,5 +93,6 @@ __all__ = [
     "unpack_bp2",
     "unpack_t5",
     "unpack_t5_mulshift",
+    "unpack_t5_to_bp2",
     "unpack_t5_u32",
 ]

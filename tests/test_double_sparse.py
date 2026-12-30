@@ -9,10 +9,15 @@ import torch
 import torch.nn.functional as F
 
 from tritcore.format.bitpack import pack_bp2
+from tritcore.kernels.cuda_ptx import (
+    build_activation_block_mask_ptx,
+    ds_bp2_gemv_int32_ptx,
+    ds_bp2_gemv_ptx,
+    has_cuda_ptx,
+)
 from tritcore.kernels.ref_ops import (
     double_sparse_ternary_ref,
     exact_int32_ternary_matmul,
-    quant_act_int8_absmax,
 )
 from tritcore.kernels.triton_double_sparse import (
     block_mask_sparsity,
@@ -123,3 +128,58 @@ def test_cuda_triton_double_sparse_parity(
     dense = exact_int32_ternary_matmul(x_i8, w_q).float() * sx * scales.view(1, m) + bias.view(1, m)
     out = triton_double_sparse(x_i8, sx, bp2, mask, block_k=64, bias=bias)
     assert torch.allclose(out, dense, atol=1e-3, rtol=1e-3)
+
+
+@pytest.mark.skipif(not has_cuda_ptx(), reason="CUDA + nvcc required for CUDA C++/PTX extension")
+@pytest.mark.parametrize("shape", [(13, 37), (129, 255), (256, 512)])
+@pytest.mark.parametrize("batch", [1, 2, 4, 8])
+@pytest.mark.parametrize("sparsity", [0.0, 0.5, 0.8, 0.95, 1.0])
+def test_cuda_ptx_ds_bp2_exact_parity(
+    shape: tuple[int, int],
+    batch: int,
+    sparsity: float,
+) -> None:
+    torch.manual_seed(404 + batch + int(sparsity * 100))
+    m, k = shape
+    w_q = torch.randint(-1, 2, (m, k), dtype=torch.int8, device="cuda")
+    scales = torch.rand(m, 1, dtype=torch.float32, device="cuda") + 0.1
+    bias = torch.randn(m, dtype=torch.float32, device="cuda")
+    bp2 = pack_bp2(w_q, scales=scales, tile_m=128, tile_k=64, swizzle=True)
+
+    x_i8 = _make_block_sparse_int8(batch, k, sparsity, block_k=64, device="cuda")
+    sx = torch.rand(batch, 1, dtype=torch.float32, device="cuda") + 0.1
+
+    mask_ref = build_activation_block_mask(x_i8, block_k=64)
+    mask_ptx = build_activation_block_mask_ptx(x_i8)
+    assert torch.equal(mask_ptx, mask_ref)
+
+    ref_i32 = exact_int32_ternary_matmul(x_i8, w_q)
+    ref_fp = ref_i32.float() * sx * scales.view(1, m) + bias.view(1, m)
+
+    out_i32 = ds_bp2_gemv_int32_ptx(x_i8, bp2, mask_ptx)
+    out_fp = ds_bp2_gemv_ptx(x_i8, sx, bp2, mask_ptx, bias=bias)
+    assert torch.equal(out_i32, ref_i32)
+    assert torch.allclose(out_fp, ref_fp, atol=1e-3, rtol=1e-3)
+
+
+@pytest.mark.skipif(not has_cuda_ptx(), reason="CUDA + nvcc required for auto-dispatch test")
+def test_double_sparse_auto_dispatch_routing() -> None:
+    torch.manual_seed(505)
+    layer = BitLinear(512, 256, bias=True, mode="ste_ref", subln=False).cuda()
+    ds = DoubleSparseBitLinear.from_bitlinear(layer, apply_relu2=True, block_k=64, backend="auto").cuda()
+
+    x_small = torch.randn(4, 512, device="cuda")
+    x_small[:, :256] = -1.0
+    y_small = ds(x_small)
+    assert ds.last_backend == "cuda_ptx"
+    assert y_small.shape == (4, 256)
+
+    x_large = torch.randn(8, 512, device="cuda")
+    x_large[:, :256] = -1.0
+    y_large = ds(x_large)
+    assert ds.last_backend == "triton"
+    assert y_large.shape == (8, 256)
+
+    ds_ref = DoubleSparseBitLinear.from_bitlinear(layer, apply_relu2=True, block_k=64, backend="ref").cuda()
+    assert torch.allclose(y_small, ds_ref(x_small), atol=1e-3, rtol=1e-3)
+    assert torch.allclose(y_large, ds_ref(x_large), atol=1e-3, rtol=1e-3)
