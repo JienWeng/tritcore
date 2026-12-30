@@ -221,8 +221,8 @@ class PackedTernaryLinear(nn.Module):
             )
         if self.backend == "triton":
             return "triton" if (x.is_cuda and has_triton()) else "ref"
-        # auto: B <= 8 decode -> register-tiled CUDA C++/PTX; B > 8 prefill -> vectorized INT8 TC Triton.
-        if x.is_cuda and has_cuda_ptx() and self.group_size is None and batch_size <= 8:
+        # auto: B <= 7 decode -> register-tiled CUDA C++/PTX; B >= 8 prefill -> vectorized INT8 TC Triton.
+        if x.is_cuda and has_cuda_ptx() and self.group_size is None and batch_size < 8:
             return "cuda_ptx"
         if x.is_cuda and has_triton():
             return "triton"

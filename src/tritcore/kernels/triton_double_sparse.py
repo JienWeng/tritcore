@@ -337,7 +337,7 @@ def triton_double_sparse(
     has_bias = bias is not None
     bias_ptr = bias.float().contiguous() if bias is not None else out_buf
 
-    if b <= 8:
+    if b < 8:
         block_m = 32
         grid = (math.ceil(m / block_m), b)
         _double_sparse_bp2_single_kernel[grid](

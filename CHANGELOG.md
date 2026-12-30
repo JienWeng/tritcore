@@ -26,7 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Fixed `_fused_weight_ternary_quant_kernel` loop bound to `range(0, GROUP_SIZE, BLOCK_K)`.
 - **Vectorized Triton Prefill & Auto-Dispatch**:
   - Vectorized `BP2_200` Triton prefill loads (`BLOCK_K_WORDS = 4` = 128 trits) and routed `B >= 8` (padding `B = 8..15` to `BLOCK_B = 16`) onto the INT8 Tensor Core `tl.dot` path.
-  - Updated `PackedTernaryLinear` and `DoubleSparseBitLinear` `backend="auto"` routing: `B <= 8` dense -> `bp2_cuda_ptx`, `B <= 8` sparse FFN -> `ds_bp2_cuda_ptx`, `B > 8` prefill -> vectorized INT8 Tensor Core Triton.
+  - Updated `PackedTernaryLinear` and `DoubleSparseBitLinear` `backend="auto"` routing: `B <= 7` dense -> `bp2_cuda_ptx`, `B <= 7` sparse FFN -> `ds_bp2_cuda_ptx`, `B >= 8` prefill -> vectorized INT8 Tensor Core Triton.
 - **Auto-Discovery of pip/uv CUDA Toolkits**:
   - `_find_nvcc()` automatically detects `nvidia/cu13`, `nvidia/cu12`, and `nvidia/cuda_nvcc` inside the active Python environment.
 

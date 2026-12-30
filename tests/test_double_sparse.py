@@ -174,11 +174,11 @@ def test_double_sparse_auto_dispatch_routing() -> None:
     assert ds.last_backend == "cuda_ptx"
     assert y_small.shape == (4, 256)
 
-    x_large = torch.randn(16, 512, device="cuda")
+    x_large = torch.randn(8, 512, device="cuda")
     x_large[:, :256] = -1.0
     y_large = ds(x_large)
     assert ds.last_backend == "triton"
-    assert y_large.shape == (16, 256)
+    assert y_large.shape == (8, 256)
 
     ds_ref = DoubleSparseBitLinear.from_bitlinear(layer, apply_relu2=True, block_k=64, backend="ref").cuda()
     assert torch.allclose(y_small, ds_ref(x_small), atol=1e-3, rtol=1e-3)

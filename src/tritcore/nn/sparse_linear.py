@@ -142,8 +142,8 @@ class DoubleSparseBitLinear(nn.Module):
             )
         if self.backend == "triton":
             return "triton" if (x.is_cuda and has_triton()) else "ref"
-        # auto: B <= 8 sparse FFN decode -> fused ds_bp2_cuda_ptx; B > 8 prefill -> Triton INT8 TC.
-        if can_ptx and batch_size <= 8:
+        # auto: B <= 7 sparse FFN decode -> fused ds_bp2_cuda_ptx; B >= 8 prefill -> Triton INT8 TC.
+        if can_ptx and batch_size < 8:
             return "cuda_ptx"
         if x.is_cuda and has_triton():
             return "triton"

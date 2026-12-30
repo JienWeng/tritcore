@@ -155,7 +155,7 @@ def test_t5_to_bp2_gpu_unpack_and_auto_dispatch(tmp_path: Path, shape: tuple[int
     assert reloaded_bp2.fmt == "BP2_200"
     assert converted_bp2.fmt == "BP2_200"
 
-    for b, expected_backend in [(1, "cuda_ptx"), (4, "cuda_ptx"), (8, "cuda_ptx"), (16, "triton")]:
+    for b, expected_backend in [(1, "cuda_ptx"), (4, "cuda_ptx"), (7, "cuda_ptx"), (8, "triton"), (16, "triton")]:
         x = torch.randn(b, k, device="cuda")
         y_t5 = reloaded_t5(x)
         y_bp2 = reloaded_bp2(x)
